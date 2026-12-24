@@ -1,0 +1,97 @@
+# Canonical gate for a static site that has no build step.
+#
+# Applies to, at .github/workflows/pr-build.yml in each:
+#   Yaqeen-Company, Yaqeen-Company-end, testelyken, scrubio.eeg,
+#   blalramdane.github.io, username.github.io
+#
+# What it catches: a page that is not a page, and a local link or asset that no longer resolves —
+# the two ways a static site breaks silently when someone renames a file or moves a folder.
+# It deliberately does not claim to check behaviour: there is no behaviour to check in HTML.
+name: pr-build
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pages:
+    name: Pages and local links
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Every page parses and every local link and asset resolves
+        run: |
+          node <<'JS'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const root = process.cwd();
+          const walk = (dir, out = []) => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              if (entry.name === '.git' || entry.name === 'node_modules') continue;
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) walk(full, out);
+              else out.push(full);
+            }
+            return out;
+          };
+
+          const files = walk(root);
+          const pages = files.filter((f) => f.toLowerCase().endsWith('.html'));
+          if (pages.length === 0) {
+            console.error('no .html pages found — nothing to check, and a gate that checks nothing must fail');
+            process.exit(1);
+          }
+
+          let problems = 0;
+          let links = 0;
+          for (const page of pages) {
+            const source = fs.readFileSync(page, 'utf8');
+            const shown = path.relative(root, page);
+            if (source.trim() === '') {
+              console.error(`empty page: ${shown}`);
+              problems += 1;
+              continue;
+            }
+            // A header/footer fragment has no <html> element and is not a page; its links still count.
+            if (!/<html[\s>]/i.test(source)) console.log(`fragment, links still checked: ${shown}`);
+            const refs = [...source.matchAll(/(?:href|src)\s*=\s*["']([^"']+)["']/gi)].map((m) => m[1]);
+            for (const ref of refs) {
+              if (/^(?:[a-z]+:|\/\/|#)/i.test(ref)) continue; // absolute URLs, anchors, mailto:, tel:, data:
+              const clean = ref.split('#')[0].split('?')[0];
+              if (!clean) continue;
+              links += 1;
+              // A ref may be percent-encoded (spaces, Arabic file names); try it as written, then decoded.
+              const candidates = [clean];
+              try { candidates.push(decodeURIComponent(clean)); } catch { /* malformed escape: keep the literal */ }
+              const resolved = candidates.some((candidate) =>
+                fs.existsSync(candidate.startsWith('/')
+                  ? path.join(root, candidate)
+                  : path.join(path.dirname(page), candidate)),
+              );
+              if (!resolved) {
+                console.error(`broken link: ${shown} -> ${ref}`);
+                problems += 1;
+              }
+            }
+          }
+
+          console.log(`${pages.length} pages, ${links} local links and assets checked`);
+          if (problems > 0) {
+            console.error(`${problems} problem(s)`);
+            process.exit(1);
+          }
+          JS
